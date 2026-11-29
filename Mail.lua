@@ -34,6 +34,7 @@ local function ScanMail()
   c.mail = counts
   c.mailMoney = money
   c.mailUpdated = time()
+  if ns.Refresh then ns.Refresh() end
 end
 
 local pending = false

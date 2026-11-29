@@ -5,6 +5,7 @@
 local ADDON, ns = ...
 
 local panel, lastSig
+local PlacePanel
 local THROTTLE = 0.25
 
 -- Retail-style, Classic trade skill and Classic enchanting windows (whichever this client has).
@@ -77,7 +78,15 @@ local function Line(r)
   end
   local icon = (C_Item and C_Item.GetItemIconByID or GetItemIcon)(r.id)
   local link = ns.GetDB().items[r.id]
-  local name = (link and link:match("%[(.-)%]")) or r.name or ("item " .. r.id)
+  local name = (link and link:match("%[(.-)%]")) or r.name
+    or (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(r.id))
+    or (GetItemInfo and GetItemInfo(r.id))
+  if not name then
+    -- Not in the client's item cache yet: ask for it and redraw when it arrives.
+    if C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(r.id) end
+    panel.dirty = true
+    name = "item " .. r.id
+  end
   local text = string.format("%s|cffffffff%s|r |cffaaaaaax%d|r", icon and ("|T" .. icon .. ":14|t ") or "", name, r.need)
   text = text .. "\n      |cff88ccffYou:|r " .. (#mine > 0 and table.concat(mine, ", ") or "|cff888888none|r")
   if alts > 0 then
@@ -94,6 +103,32 @@ local function Render(title, list)
   panel:SetHeight(panel.text:GetStringHeight() + 20)
 end
 
+-- Default spot: clear of the window's close button and the tab strip on its right edge.
+local DEFAULT_X, DEFAULT_Y = 40, -24
+
+local function Offsets()
+  local db = ns.GetDB()
+  db.craftingPos = db.craftingPos or {}
+  return db.craftingPos
+end
+
+PlacePanel = function()
+  local host = panel.host
+  if not host then return end
+  local pos = Offsets()[host:GetName() or "?"]
+  panel:ClearAllPoints()
+  panel:SetPoint("TOPLEFT", host, "TOPRIGHT", pos and pos[1] or DEFAULT_X, pos and pos[2] or DEFAULT_Y)
+end
+
+local function SavePosition()
+  local host = panel.host
+  if not host then return end
+  local x = panel:GetLeft() - host:GetRight()
+  local y = panel:GetTop() - host:GetTop()
+  Offsets()[host:GetName() or "?"] = { math.floor(x + 0.5), math.floor(y + 0.5) }
+  PlacePanel()
+end
+
 local function Update()
   if not ns.GetDB() or ns.GetDB().crafting == false then panel:Hide() return end
   local host = VisibleHost()
@@ -103,9 +138,8 @@ local function Update()
   local sig = tostring(host) .. (title or "")
   for _, r in ipairs(list) do sig = sig .. ":" .. r.id end
   if panel.host ~= host then
-    panel:ClearAllPoints()
-    panel:SetPoint("TOPLEFT", host, "TOPRIGHT", 4, 0)
     panel.host = host
+    PlacePanel()
   end
   panel:Show()
   if sig ~= lastSig or panel.dirty then
@@ -129,6 +163,23 @@ local function Create()
   end
   panel.text = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   panel.text:SetPoint("TOPLEFT", 10, -10)
+  -- Drag to move it (the spot is remembered per profession window); right-click puts it back.
+  panel:EnableMouse(true)
+  panel:SetMovable(true)
+  panel:SetClampedToScreen(true)
+  panel:RegisterForDrag("LeftButton")
+  panel:SetScript("OnDragStart", panel.StartMoving)
+  panel:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing()
+    self:SetUserPlaced(false) -- AltVault keeps the position itself
+    SavePosition()
+  end)
+  panel:SetScript("OnMouseUp", function(self, button)
+    if button == "RightButton" and self.host then
+      Offsets()[self.host:GetName() or "?"] = nil
+      PlacePanel()
+    end
+  end)
   panel.text:SetWidth(230)
   panel.text:SetJustifyH("LEFT")
   panel.text:SetSpacing(2)

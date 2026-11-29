@@ -1,6 +1,7 @@
--- AltVault: track bags, bank, equipped items and gold for every character.
--- Data lives in AltVaultDB (account-wide SavedVariables). Use the sync script
--- (AltVault/sync/altvault-sync.lua) to share data between two accounts.
+-- AltVault: track bags, bank, mail, equipped items and gold for every character.
+-- Data lives in AltVaultDB (per-account SavedVariables). The sync script
+-- (AltVault/sync/altvault-sync.lua) merges data between accounts and numbers them
+-- ("Account 1", "Account 2", ...).
 
 local ADDON, ns = ...
 local DB
@@ -62,6 +63,10 @@ local function Money(copper)
   return string.format("|cffffd700%dg|r |cffc7c7cf%ds|r |cffeda55f%dc|r", g, s, c)
 end
 
+local function Gold(copper)
+  return string.format("|cffffd700%dg|r", math.floor((copper or 0) / 10000))
+end
+
 local function ShortName(key)
   return (key:match("^(.-)%-") or key)
 end
@@ -69,9 +74,37 @@ end
 local function Ago(t)
   if not t then return "never" end
   local d = time() - t
+  if d < 60 then return "just now" end
   if d < 3600 then return math.floor(d / 60) .. "m ago" end
   if d < 86400 then return math.floor(d / 3600) .. "h ago" end
   return math.floor(d / 86400) .. "d ago"
+end
+
+-- Forever can return an empty realm name; try the other APIs before giving up.
+local function RealmName()
+  local r = GetNormalizedRealmName and GetNormalizedRealmName()
+  if not r or r == "" then r = GetRealmName and GetRealmName() end
+  if not r or r == "" then
+    local _, rr = UnitFullName("player")
+    r = rr
+  end
+  return r or ""
+end
+
+------------------------------------------------------------------------
+-- Accounts: the sync script stores the account list (DB.accounts) and which
+-- account this SavedVariables file belongs to (DB.thisAccount).
+------------------------------------------------------------------------
+local function AccountOf(char)
+  return char.account or DB.thisAccount
+end
+
+local function AccountLabel(acc)
+  if not acc then return "This account" end
+  for i, name in ipairs(DB.accounts or {}) do
+    if name == acc then return "Account " .. i end
+  end
+  return "Account ?"
 end
 
 ------------------------------------------------------------------------
@@ -121,15 +154,20 @@ end
 local function UpdateBasics()
   local c = Me()
   c.class = select(2, UnitClass("player"))
+  c.race = select(2, UnitRace("player"))
+  c.sex = UnitSex("player")
   c.level = UnitLevel("player")
   c.faction = UnitFactionGroup("player")
   c.money = GetMoney()
   c.updated = time()
+  if DB.thisAccount then c.account = DB.thisAccount end
 end
 
 local function ScanBags()
+  local counts, slots = ScanContainers(BAGS)
+  if slots == 0 then return end -- bags not readable (loading screen / logging out): keep the old snapshot
   local c = Me()
-  c.bags = ScanContainers(BAGS)
+  c.bags = counts
   c.equipped = ScanEquipped()
   UpdateBasics()
 end
@@ -185,6 +223,20 @@ local function Search(query)
   return results
 end
 
+local function FindChar(name)
+  if not name or name == "" then return nil end
+  if DB.chars[name] then return name end
+  name = (name:match("^([^%-]+)") or name):lower()
+  local found
+  for key in pairs(DB.chars) do
+    if ShortName(key):lower() == name then
+      if found then return nil end -- same name on two realms: ambiguous
+      found = key
+    end
+  end
+  return found
+end
+
 ------------------------------------------------------------------------
 -- Tooltip
 ------------------------------------------------------------------------
@@ -229,27 +281,237 @@ local function HookTooltips()
 end
 
 ------------------------------------------------------------------------
--- Window
+-- Window: character sidebar grouped by account (left), bags/bank/mail (right)
 ------------------------------------------------------------------------
 local frame
+local selectedKey
+local selectedTab = "bags"
 
-local function SetBody(text)
-  frame.body:SetText(text)
-  frame.child:SetHeight(frame.body:GetStringHeight() + 20)
-  frame.scroll:SetVerticalScroll(0)
+local TABS = {
+  { key = "bags", label = "Bags", icon = "Interface\\Icons\\INV_Misc_Bag_08" },
+  { key = "bank", label = "Bank", icon = "Interface\\Icons\\INV_Box_02" },
+  { key = "mail", label = "Mail", icon = "Interface\\Icons\\INV_Letter_15" },
+}
+
+local CLASS_CIRCLES = "Interface\\TargetingFrame\\UI-Classes-Circles"
+local RACE_ATLAS = { Scourge = "undead", NightElf = "nightelf", BloodElf = "bloodelf" }
+
+-- Race/gender head icon when the client has it, otherwise the class icon.
+local function SetPortrait(tex, char)
+  if char.race and char.sex and C_Texture and C_Texture.GetAtlasInfo then
+    local race = RACE_ATLAS[char.race] or char.race:lower()
+    local atlas = "raceicon-" .. race .. "-" .. (char.sex == 3 and "female" or "male")
+    if C_Texture.GetAtlasInfo(atlas) then
+      tex:SetTexCoord(0, 1, 0, 1)
+      tex:SetAtlas(atlas)
+      return true
+    end
+  end
+  tex:SetTexture(CLASS_CIRCLES)
+  local co = CLASS_ICON_TCOORDS and char.class and CLASS_ICON_TCOORDS[char.class]
+  if co then tex:SetTexCoord(unpack(co)) else tex:SetTexCoord(0, 1, 0, 1) end
+  return false
+end
+
+local function SetClassBadge(tex, char, show)
+  local co = CLASS_ICON_TCOORDS and char.class and CLASS_ICON_TCOORDS[char.class]
+  if show and co then
+    tex:SetTexture(CLASS_CIRCLES)
+    tex:SetTexCoord(unpack(co))
+    tex:Show()
+  else
+    tex:Hide()
+  end
+end
+
+-- Characters grouped by account (Account 1, 2, ...), highest level first.
+local function Grouped()
+  local groups, byAcc = {}, {}
+  for key, c in pairs(DB.chars) do
+    local acc = AccountOf(c) or false
+    if byAcc[acc] == nil then
+      byAcc[acc] = { acc = acc or nil, keys = {}, money = 0 }
+      table.insert(groups, byAcc[acc])
+    end
+    local g = byAcc[acc]
+    table.insert(g.keys, key)
+    g.money = g.money + (c.money or 0) + (c.mailMoney or 0)
+  end
+  local order = {}
+  for i, name in ipairs(DB.accounts or {}) do order[name] = i end
+  table.sort(groups, function(a, b) return (order[a.acc] or 99) < (order[b.acc] or 99) end)
+  for _, g in ipairs(groups) do
+    table.sort(g.keys, function(a, b)
+      local la, lb = DB.chars[a].level or 0, DB.chars[b].level or 0
+      if la ~= lb then return la > lb end
+      return a < b
+    end)
+  end
+  return groups
+end
+
+local RefreshContent
+
+local function SelectChar(key)
+  selectedKey = key
+  frame.box:SetText("")
+  frame.box:ClearFocus()
+end
+
+local function SidebarRow(i)
+  local side = frame.side
+  local row = side.rows[i]
+  if row then return row end
+  row = CreateFrame("Button", nil, side.child)
+  row:SetSize(180, 40)
+  row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+  row.sel = row:CreateTexture(nil, "BACKGROUND")
+  row.sel:SetAllPoints()
+  row.sel:SetColorTexture(1, 0.82, 0, 0.18)
+  row.portrait = row:CreateTexture(nil, "ARTWORK")
+  row.portrait:SetSize(34, 34)
+  row.portrait:SetPoint("LEFT", 4, 0)
+  row.badge = row:CreateTexture(nil, "OVERLAY")
+  row.badge:SetSize(15, 15)
+  row.badge:SetPoint("BOTTOMRIGHT", row.portrait, "BOTTOMRIGHT", 3, -3)
+  row.name = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  row.name:SetPoint("TOPLEFT", row.portrait, "TOPRIGHT", 8, -2)
+  row.sub = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  row.sub:SetPoint("BOTTOMLEFT", row.portrait, "BOTTOMRIGHT", 8, 2)
+  row:SetScript("OnClick", function(self)
+    SelectChar(self.key)
+    ns.Refresh()
+  end)
+  side.rows[i] = row
+  return row
+end
+
+local function RefreshSidebar()
+  local side = frame.side
+  for _, h in ipairs(side.headers) do h:Hide() end
+  for _, r in ipairs(side.rows) do r:Hide() end
+  local y, nh, nr, total = -4, 0, 0, 0
+  for _, g in ipairs(Grouped()) do
+    total = total + g.money
+    nh = nh + 1
+    local h = side.headers[nh]
+    if not h then
+      h = side.child:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+      h:SetJustifyH("LEFT")
+      side.headers[nh] = h
+    end
+    h:ClearAllPoints()
+    h:SetPoint("TOPLEFT", 6, y)
+    h:SetText(AccountLabel(g.acc) .. "   " .. Gold(g.money))
+    h:Show()
+    y = y - 20
+    for _, key in ipairs(g.keys) do
+      local c = DB.chars[key]
+      nr = nr + 1
+      local row = SidebarRow(nr)
+      row.key = key
+      row:ClearAllPoints()
+      row:SetPoint("TOPLEFT", 2, y)
+      SetClassBadge(row.badge, c, SetPortrait(row.portrait, c))
+      row.name:SetText(ClassColored(c, ShortName(key)) .. (key == playerKey and " |cff33ff99(you)|r" or ""))
+      row.sub:SetText("|cffaaaaaa" .. (c.level and ("lvl " .. c.level) or "lvl ?") .. "|r   " .. Gold(c.money))
+      row.sel:SetShown(key == selectedKey)
+      row:Show()
+      y = y - 42
+    end
+    y = y - 8
+  end
+  side.child:SetHeight(-y + 4)
+  frame.total:SetText("All characters: " .. Money(total))
+end
+
+-- Item grid -----------------------------------------------------------
+local CELL, GAP, COLS = 36, 4, 10
+
+local function QualityRGB(link)
+  -- Forever links use "|cnIQ<quality>:" instead of a hex color
+  local q = link and tonumber(link:match("|cnIQ(%d+):"))
+  local qc = q and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
+  if qc then return qc.r, qc.g, qc.b end
+  local hex = link and link:match("|c%x%x(%x%x%x%x%x%x)")
+  if not hex then return 0.3, 0.3, 0.3 end
+  return tonumber(hex:sub(1, 2), 16) / 255, tonumber(hex:sub(3, 4), 16) / 255, tonumber(hex:sub(5, 6), 16) / 255
+end
+
+local function ItemButton(i)
+  local grid = frame.grid
+  local b = grid.buttons[i]
+  if b then return b end
+  b = CreateFrame("Button", nil, grid.child)
+  b:SetSize(CELL, CELL)
+  b.border = b:CreateTexture(nil, "BACKGROUND")
+  b.border:SetAllPoints()
+  b.icon = b:CreateTexture(nil, "ARTWORK")
+  b.icon:SetPoint("TOPLEFT", 2, -2)
+  b.icon:SetPoint("BOTTOMRIGHT", -2, 2)
+  b.icon:SetTexCoord(0.07, 0.93, 0.07, 0.93)
+  b.count = b:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+  b.count:SetPoint("BOTTOMRIGHT", -2, 2)
+  b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+  b:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    if self.link then GameTooltip:SetHyperlink(self.link) else GameTooltip:SetItemByID(self.id) end
+    GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  -- Shift-click links the item in chat, like a normal bag slot.
+  b:SetScript("OnClick", function(self)
+    if self.link and HandleModifiedItemClick then HandleModifiedItemClick(self.link) end
+  end)
+  grid.buttons[i] = b
+  return b
+end
+
+local function ShowGrid(counts)
+  local grid = frame.grid
+  local list = {}
+  for id, n in pairs(counts or {}) do
+    local link = DB.items[id]
+    table.insert(list, { id = id, n = n, link = link, name = NameOf(link) or ("item " .. id) })
+  end
+  table.sort(list, function(a, b) return a.name < b.name end)
+  for i, it in ipairs(list) do
+    local b = ItemButton(i)
+    b.id, b.link = it.id, it.link
+    b.icon:SetTexture(GetIcon(it.id) or "Interface\\Icons\\INV_Misc_QuestionMark")
+    b.border:SetColorTexture(QualityRGB(it.link))
+    b.count:SetText(it.n > 1 and it.n or "")
+    b:ClearAllPoints()
+    local col, row = (i - 1) % COLS, math.floor((i - 1) / COLS)
+    b:SetPoint("TOPLEFT", 4 + col * (CELL + GAP), -4 - row * (CELL + GAP))
+    b:Show()
+  end
+  for i = #list + 1, #grid.buttons do grid.buttons[i]:Hide() end
+  grid.child:SetHeight(math.ceil(#list / COLS) * (CELL + GAP) + 8)
+  grid:SetVerticalScroll(0)
+  return #list
+end
+
+local function SetText(text)
+  local t = frame.text
+  t.body:SetText(text)
+  t.child:SetHeight(t.body:GetStringHeight() + 20)
+  t:SetVerticalScroll(0)
 end
 
 local function ShowSearch(query)
+  frame.grid:Hide()
+  frame.text:Show()
+  frame.header:SetText("Search: |cffffffff" .. query .. "|r")
+  frame.status:SetText("")
   local results = Search(query)
   if #results == 0 then
-    SetBody(query == "" and "|cff888888Type an item name above.|r" or "|cff888888No matches for '" .. query .. "'.|r")
+    SetText("|cff888888No matches for '" .. query .. "'.|r")
     return
   end
   local lines = {}
-  local shown = 0
-  for _, r in ipairs(results) do
-    shown = shown + 1
-    if shown > 60 then
+  for i, r in ipairs(results) do
+    if i > 60 then
       table.insert(lines, "|cff888888... " .. (#results - 60) .. " more, refine your search.|r")
       break
     end
@@ -257,37 +519,51 @@ local function ShowSearch(query)
     table.insert(lines, (icon and ("|T" .. icon .. ":16|t ") or "") .. r.link .. "  |cffffffffx" .. r.total .. "|r")
     local _, rows = WhoHas(r.id)
     for _, row in ipairs(rows) do
-      table.insert(lines, string.format("      %s  |cffaaaaaa%s|r  %d",
-        ClassColored(row.char, ShortName(row.key)), LOCATION_LABEL[row.where], row.count))
+      table.insert(lines, string.format("      %s  |cffaaaaaa%s, %s|r  %d",
+        ClassColored(row.char, ShortName(row.key)), AccountLabel(AccountOf(row.char)),
+        LOCATION_LABEL[row.where], row.count))
     end
   end
-  SetBody(table.concat(lines, "\n"))
+  SetText(table.concat(lines, "\n"))
 end
 
-local function ShowCharacters()
-  local keys = {}
-  local total = 0
-  for key, c in pairs(DB.chars) do
-    table.insert(keys, key)
-    total = total + (c.money or 0) + (c.mailMoney or 0)
+RefreshContent = function()
+  for _, t in ipairs(frame.tabs) do t.sel:SetShown(t.key == selectedTab) end
+  local query = frame.box:GetText()
+  if query and query ~= "" then return ShowSearch(query) end
+
+  frame.text:Hide()
+  frame.grid:Show()
+  local c = selectedKey and DB.chars[selectedKey]
+  if not c then
+    frame.header:SetText("")
+    frame.status:SetText("|cff888888Pick a character on the left.|r")
+    ShowGrid({})
+    return
   end
-  table.sort(keys, function(a, b) return (DB.chars[a].money or 0) > (DB.chars[b].money or 0) end)
-  local lines = { "|cffffffffAll characters: " .. Money(total) .. "|r", " " }
-  for _, key in ipairs(keys) do
-    local c = DB.chars[key]
-    table.insert(lines, string.format("%s |cffaaaaaa(%s%s)|r", ClassColored(c, key),
-      c.level and ("lvl " .. c.level) or "?", c.account and (", " .. c.account) or ""))
-    table.insert(lines, string.format("      %s%s   |cff888888bags %s, bank %s, mail %s|r", Money(c.money),
-      (c.mailMoney or 0) > 0 and ("  |cff888888+ in mail|r " .. Money(c.mailMoney)) or "",
-      Ago(c.updated), c.bankUpdated and Ago(c.bankUpdated) or "not seen - visit a bank",
-      c.mailUpdated and Ago(c.mailUpdated) or "not seen - visit a mailbox"))
+  local className = c.class and LOCALIZED_CLASS_NAMES_MALE and LOCALIZED_CLASS_NAMES_MALE[c.class] or ""
+  frame.header:SetText(string.format("%s  |cffaaaaaalvl %s %s  -  %s|r   %s",
+    ClassColored(c, ShortName(selectedKey)), c.level or "?", className,
+    AccountLabel(AccountOf(c)), Money(c.money)))
+
+  local n = ShowGrid(c[selectedTab])
+  local status
+  if selectedTab == "bags" then
+    status = n .. " different items, updated " .. Ago(c.updated)
+  elseif selectedTab == "bank" then
+    status = c.bankUpdated and (n .. " different items, bank seen " .. Ago(c.bankUpdated))
+      or "Bank not seen yet: visit a banker on this character."
+  elseif c.mailUpdated then
+    status = n .. " different items + " .. Money(c.mailMoney) .. " in mail, checked " .. Ago(c.mailUpdated)
+  else
+    status = "Mailbox not checked yet: open a mailbox on this character."
   end
-  SetBody(table.concat(lines, "\n"))
+  frame.status:SetText("|cffaaaaaa" .. status .. "|r")
 end
 
 local function CreateWindow()
   frame = CreateFrame("Frame", "AltVaultFrame", UIParent, "BasicFrameTemplateWithInset")
-  frame:SetSize(480, 460)
+  frame:SetSize(660, 500)
   frame:SetPoint("CENTER")
   frame:SetMovable(true)
   frame:EnableMouse(true)
@@ -302,45 +578,115 @@ local function CreateWindow()
   title:SetPoint("TOP", 0, -5)
   title:SetText("AltVault")
 
+  -- Sidebar: characters by account
+  local side = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+  side:SetPoint("TOPLEFT", 10, -30)
+  side:SetPoint("BOTTOMLEFT", 10, 30)
+  side:SetWidth(186)
+  side.child = CreateFrame("Frame", nil, side)
+  side.child:SetSize(186, 10)
+  side:SetScrollChild(side.child)
+  side.headers, side.rows = {}, {}
+  frame.side = side
+
+  local divider = frame:CreateTexture(nil, "ARTWORK")
+  divider:SetColorTexture(1, 1, 1, 0.12)
+  divider:SetWidth(1)
+  divider:SetPoint("TOPLEFT", 222, -30)
+  divider:SetPoint("BOTTOMLEFT", 222, 10)
+
+  frame.total = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  frame.total:SetPoint("BOTTOMLEFT", 14, 12)
+
+  -- Right side: Bags / Bank / Mail icons, search box, header, content
+  frame.tabs = {}
+  for i, def in ipairs(TABS) do
+    local t = CreateFrame("Button", nil, frame)
+    t:SetSize(36, 36)
+    t:SetPoint("TOPLEFT", 236 + (i - 1) * 46, -30)
+    t.key = def.key
+    local icon = t:CreateTexture(nil, "ARTWORK")
+    icon:SetAllPoints()
+    icon:SetTexture(def.icon)
+    t:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square", "ADD")
+    t.sel = t:CreateTexture(nil, "OVERLAY")
+    t.sel:SetPoint("TOPLEFT", -6, 6)
+    t.sel:SetPoint("BOTTOMRIGHT", 6, -6)
+    t.sel:SetTexture("Interface\\Buttons\\CheckButtonHilight")
+    t.sel:SetBlendMode("ADD")
+    t:SetScript("OnClick", function(self)
+      selectedTab = self.key
+      frame.box:SetText("")
+      frame.box:ClearFocus()
+      RefreshContent()
+    end)
+    t:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:SetText(def.label)
+      GameTooltip:Show()
+    end)
+    t:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    frame.tabs[i] = t
+  end
+
   local box = CreateFrame("EditBox", nil, frame, "InputBoxTemplate")
-  box:SetSize(290, 22)
-  box:SetPoint("TOPLEFT", 20, -32)
+  box:SetSize(200, 22)
+  box:SetPoint("TOPRIGHT", -18, -36)
   box:SetAutoFocus(false)
-  box:SetScript("OnTextChanged", function(self) ShowSearch(self:GetText()) end)
+  local hint = box:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  hint:SetPoint("LEFT", 2, 0)
+  hint:SetText("Search all characters")
+  box:SetScript("OnTextChanged", function(self)
+    hint:SetShown(self:GetText() == "")
+    RefreshContent()
+  end)
   box:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
   box:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
   frame.box = box
 
-  local btn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-  btn:SetSize(130, 22)
-  btn:SetPoint("LEFT", box, "RIGHT", 10, 0)
-  btn:SetText("Characters & Gold")
-  btn:SetScript("OnClick", function() box:SetText(""); box:ClearFocus(); ShowCharacters() end)
+  frame.header = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  frame.header:SetPoint("TOPLEFT", 236, -76)
+  frame.header:SetPoint("RIGHT", -16, 0)
+  frame.header:SetJustifyH("LEFT")
 
-  local scroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
-  scroll:SetPoint("TOPLEFT", 14, -62)
-  scroll:SetPoint("BOTTOMRIGHT", -32, 12)
-  local child = CreateFrame("Frame", nil, scroll)
-  child:SetSize(420, 10)
-  scroll:SetScrollChild(child)
-  local body = child:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  body:SetPoint("TOPLEFT", 4, -4)
-  body:SetWidth(410)
-  body:SetJustifyH("LEFT")
-  body:SetSpacing(3)
-  frame.scroll, frame.child, frame.body = scroll, child, body
+  frame.status = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  frame.status:SetPoint("BOTTOMLEFT", 236, 12)
+  frame.status:SetPoint("RIGHT", -16, 0)
+  frame.status:SetJustifyH("LEFT")
+
+  local grid = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+  grid:SetPoint("TOPLEFT", 232, -96)
+  grid:SetPoint("BOTTOMRIGHT", -32, 30)
+  grid.child = CreateFrame("Frame", nil, grid)
+  grid.child:SetSize(COLS * (CELL + GAP) + 8, 10)
+  grid:SetScrollChild(grid.child)
+  grid.buttons = {}
+  frame.grid = grid
+
+  local text = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
+  text:SetPoint("TOPLEFT", 232, -96)
+  text:SetPoint("BOTTOMRIGHT", -32, 30)
+  text.child = CreateFrame("Frame", nil, text)
+  text.child:SetSize(380, 10)
+  text:SetScrollChild(text.child)
+  text.body = text.child:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  text.body:SetPoint("TOPLEFT", 4, -4)
+  text.body:SetWidth(380)
+  text.body:SetJustifyH("LEFT")
+  text.body:SetSpacing(3)
+  text:Hide()
+  frame.text = text
 end
 
-local function OpenWindow(query, characters)
+-- query: search text. noFocus: open without putting the cursor in the search box.
+local function OpenWindow(query, noFocus)
   if not frame then CreateWindow() end
+  if not (selectedKey and DB.chars[selectedKey]) then selectedKey = playerKey end
   frame:Show()
-  if query and query ~= "" then
-    frame.box:SetText(query)
-  else
-    frame.box:SetText("")
-    ShowCharacters()
-    if not characters then frame.box:SetFocus() end
-  end
+  frame.box:SetText(query or "")
+  RefreshSidebar()
+  RefreshContent()
+  if (not query or query == "") and not noFocus then frame.box:SetFocus() end
 end
 
 -- Shared with Mail.lua, Minimap.lua and Crafting.lua
@@ -357,6 +703,12 @@ ns.OpenWindow = OpenWindow
 ns.ToggleWindow = function()
   if frame and frame:IsShown() then frame:Hide() else OpenWindow("") end
 end
+ns.Refresh = function()
+  if frame and frame:IsShown() then
+    RefreshSidebar()
+    RefreshContent()
+  end
+end
 
 ------------------------------------------------------------------------
 -- Slash commands
@@ -368,18 +720,20 @@ SlashCmdList.ALTVAULT = function(msg)
   local cmd, rest = msg:match("^(%S+)%s*(.-)$")
   cmd = cmd and cmd:lower()
   if cmd == "delete" and rest ~= "" then
-    if DB.chars[rest] then
-      DB.chars[rest] = nil
-      print("|cff33ff99AltVault|r: removed " .. rest)
+    local key = FindChar(rest)
+    if key then
+      DB.chars[key] = nil
+      print("|cff33ff99AltVault|r: removed " .. key)
+      ns.Refresh()
     else
-      print("|cff33ff99AltVault|r: no character named '" .. rest .. "' (use Name-Realm, see /vault)")
+      print("|cff33ff99AltVault|r: no character named '" .. rest .. "'")
     end
   elseif cmd == "minimap" and rest == "" then
     ns.ToggleMinimapButton()
   elseif cmd == "crafting" and rest == "" then
     ns.ToggleCraftingPanel()
   elseif cmd == "help" then
-    print("|cff33ff99AltVault|r: /vault - open window | /vault <item> - search | /vault delete Name-Realm")
+    print("|cff33ff99AltVault|r: /vault - open window | /vault <item> - search | /vault delete <name>")
     print("|cff33ff99AltVault|r: /vault minimap - hide/show minimap button | /vault crafting - reagent panel on/off")
   elseif frame and frame:IsShown() and msg == "" then
     frame:Hide()
@@ -410,6 +764,7 @@ local function QueueScan()
     pending = false
     ScanBags()
     ScanBank()
+    ns.Refresh()
   end)
 end
 
@@ -420,23 +775,33 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     DB = AltVaultDB
     DB.chars = DB.chars or {}
     DB.items = DB.items or {}
-    DB.version = 1
+    DB.version = 2
   elseif event == "PLAYER_LOGIN" then
-    playerKey = UnitName("player") .. "-" .. GetRealmName()
+    local name, realm = UnitName("player"), RealmName()
+    playerKey = realm ~= "" and (name .. "-" .. realm) or name
+    -- 1.0/1.1 saved "Name-" when Forever returned an empty realm: move that data to the new key.
+    for _, old in ipairs({ name .. "-", name }) do
+      if old ~= playerKey and DB.chars[old] then
+        if not DB.chars[playerKey] then DB.chars[playerKey] = DB.chars[old] end
+        DB.chars[old] = nil
+      end
+    end
     HookTooltips()
     ns.UpdateMinimapButton()
-    C_Timer.After(3, ScanBags)
+    C_Timer.After(3, function() ScanBags() ns.Refresh() end)
   elseif not playerKey then
     return
   elseif event == "BANKFRAME_OPENED" then
     bankOpen = true
-    C_Timer.After(0.5, ScanBank)
+    C_Timer.After(0.5, function() ScanBank() ns.Refresh() end)
   elseif event == "BANKFRAME_CLOSED" then
     bankOpen = false
   elseif event == "PLAYER_MONEY" then
     UpdateBasics()
+    ns.Refresh()
   elseif event == "PLAYER_LOGOUT" then
-    ScanBags()
+    -- No scan here: while logging out the game reports empty bags and 0 gold,
+    -- which used to wipe the snapshot. Bags are already saved on every change.
   else
     QueueScan()
   end

@@ -35,8 +35,40 @@ local owner = {}
 for _, acc in ipairs(accounts) do
   for path in sh("find " .. q(accountDir .. "/" .. acc) .. " -mindepth 2 -maxdepth 2 -type d"):gmatch("[^\n]+") do
     local char = path:match("([^/]+)$")
-    if char:find("-", 1, true) and not path:find("/SavedVariables/", 1, true) then owner[char] = acc end
+    if char:find("-", 1, true) and not path:find("/SavedVariables/", 1, true) then
+      owner[char] = acc
+      -- Forever can give addons an empty realm, so also match on the name alone.
+      owner[(char:match("^([^%-]+)") or char):lower()] = acc
+    end
   end
+end
+
+local function OwnerOf(key)
+  return owner[key] or owner[(key:match("^([^%-]+)") or key):lower()]
+end
+
+-- "Name-" (empty realm, saved by 1.0/1.1) and "Name" are the same character.
+local function Canon(key) return (key:gsub("%-$", "")) end
+
+-- Each part of a character's record is taken from whichever account saw it most recently.
+local PARTS = {
+  { ts = "updated", fields = { "updated", "class", "race", "sex", "level", "faction", "money", "bags", "equipped" } },
+  { ts = "bankUpdated", fields = { "bankUpdated", "bank" } },
+  { ts = "mailUpdated", fields = { "mailUpdated", "mail", "mailMoney" } },
+}
+
+local function MergeChar(cur, c)
+  if not cur then
+    local copy = {}
+    for k, v in pairs(c) do copy[k] = v end
+    return copy
+  end
+  for _, part in ipairs(PARTS) do
+    if (c[part.ts] or 0) > (cur[part.ts] or 0) then
+      for _, f in ipairs(part.fields) do cur[f] = c[f] end
+    end
+  end
+  return cur
 end
 
 local function load(file)
@@ -57,15 +89,30 @@ for _, acc in ipairs(accounts) do
     perAccount[acc] = db
     for id, link in pairs(db.items or {}) do merged.items[id] = link end
     for key, c in pairs(db.chars or {}) do
-      local cur = merged.chars[key]
-      if not cur or (c.updated or 0) > (cur.updated or 0) then merged.chars[key] = c end
+      local k = Canon(key)
+      merged.chars[k] = MergeChar(merged.chars[k], c)
     end
   else
     print(("  %s: no AltVault data yet (log in a character on this account first)"):format(acc))
   end
 end
 
-for key, c in pairs(merged.chars) do c.account = owner[key] or c.account end
+-- If a character exists both as "Name" and "Name-Realm", keep the one with the realm.
+for key, c in pairs(merged.chars) do
+  if not key:find("-", 1, true) then
+    for other, oc in pairs(merged.chars) do
+      if other ~= key and other:lower():match("^([^%-]+)%-") == key:lower() then
+        merged.chars[other] = MergeChar(oc, c)
+        merged.chars[key] = nil
+        break
+      end
+    end
+  end
+end
+
+for key, c in pairs(merged.chars) do c.account = OwnerOf(key) or c.account end
+-- Accounts are shown in game as "Account 1", "Account 2", ... in this order.
+merged.accounts = accounts
 
 -- Serializer producing WoW-style SavedVariables
 local function ser(v, indent, out)
@@ -96,6 +143,7 @@ local function TextFor(acc)
   local db = {}
   for k, v in pairs(perAccount[acc] or {}) do db[k] = v end
   db.chars, db.items, db.version = merged.chars, merged.items, merged.version
+  db.accounts, db.thisAccount = merged.accounts, acc
   local out = { "\nAltVaultDB = " }
   ser(db, "", out)
   out[#out + 1] = "\n"
