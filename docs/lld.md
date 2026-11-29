@@ -22,7 +22,7 @@ AltVault sparar vad varje karaktär har (väskor, bank, post, utrustning, guld) 
 | Kärna och UI | `AltVault.lua` | Kompatibilitetshjälpare (`C_Container` eller gamla API:t), realmnamn (`RealmName`), skanning, sökning, tooltip-krokar, valvfönstret (sidopanel per konto, föremålsrutnät, sökruta), slash-kommandon, händelser. Delar hjälpfunktioner med de andra filerna via `ns` |
 | Post | `Mail.lua` | Läser postlådan när den är öppen (`ScanMail`) → `mail`, `mailMoney`, `mailUpdated` |
 | Minimapknapp | `Minimap.lua` | Knapp vid minimappen som kan dras; läge och synlighet i `AltVaultDB.minimap` |
-| Reagenspanel | `Crafting.lua` | Panel bredvid yrkesfönstret med behov, innehav och vilka alts som har mer; av/på i `AltVaultDB.crafting` |
+| Reagenspanel | `Crafting.lua` | Panel bredvid yrkesfönstret med behov, innehav och vilka alts som har mer; av/på i `AltVaultDB.crafting`. Står som standard 40 px till höger om och 24 px under fönstrets övre högra hörn, fritt från stängknappen och flikraden. Kan dras (läget sparas per yrkesfönster i `AltVaultDB.craftingPos`), högerklick återställer. Reagensnamn som inte finns i klientens cache hämtas med `C_Item.GetItemNameByID`/`GetItemInfo`, och panelen ritas om när datan kommer |
 | Synk | `sync/altvault-sync.lua` | Slår ihop `AltVaultDB` från alla konton i en WoW-installation |
 | Synk (Mac) | `sync/Sync AltVault.command` | Dubbelklickbar start av synkskriptet |
 
@@ -104,6 +104,7 @@ AltVaultDB = {
   thisAccount = "KONTO_A",                   -- synkskriptet; vilket konto filen tillhör
   minimap = { angle = 200, hide = false },   -- per konto
   crafting = true,                           -- per konto (false = panelen av)
+  craftingPos = { [fönsternamn] = { x, y } }, -- per konto; reagenspanelens läge per yrkesfönster
 }
 ```
 
@@ -129,5 +130,5 @@ AltVaultDB = {
 | [AV-KRAV-004](https://github.com/JoseMdS/altvault/issues/7) Antal i tooltips | `AltVault.lua`: `WhoHas`, `AddTooltipLines`, `HookTooltips` | rökprov |
 | [AV-KRAV-005](https://github.com/JoseMdS/altvault/issues/9) Synk mellan konton | `sync/altvault-sync.lua`: `OwnerOf`, `Canon`, `MergeChar` | två fejkade konton |
 | [AV-KRAV-006](https://github.com/JoseMdS/altvault/issues/10) Egna inställningar per konto | `sync/altvault-sync.lua`: `TextFor` | två fejkade konton |
-| [AV-KRAV-008](https://github.com/JoseMdS/altvault/issues/14) Reagenspanel | `Crafting.lua`: `SelectedReagents`, `Update`, `ns.ToggleCraftingPanel` | rökprov |
+| [AV-KRAV-008](https://github.com/JoseMdS/altvault/issues/14) Reagenspanel | `Crafting.lua`: `SelectedReagents`, `Line`, `Update`, `PlacePanel`, `SavePosition`, `ns.ToggleCraftingPanel` | rökprov |
 | [AV-KRAV-009](https://github.com/JoseMdS/altvault/issues/16) Minimapknapp | `Minimap.lua`: `Create`, `Place`, `ns.ToggleMinimapButton` | rökprov |
