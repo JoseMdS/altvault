@@ -2,7 +2,7 @@
 ## Title: AltVault
 ## Notes: Search bags, bank, mail and gold across all your characters (and both accounts with the sync script).
 ## Author: jose
-## Version: 1.1.0
+## Version: 1.2.0
 ## SavedVariables: AltVaultDB
 
 AltVault.lua
