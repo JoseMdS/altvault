@@ -52,9 +52,11 @@ local function Canon(key) return (key:gsub("%-$", "")) end
 
 -- Each part of a character's record is taken from whichever account saw it most recently.
 local PARTS = {
-  { ts = "updated", fields = { "updated", "class", "race", "sex", "level", "faction", "money", "bags", "equipped" } },
+  { ts = "updated", fields = { "updated", "class", "race", "sex", "level", "faction", "money", "bags", "equipped",
+                               "xp", "xpMax", "rested", "resting" } },
   { ts = "bankUpdated", fields = { "bankUpdated", "bank" } },
-  { ts = "mailUpdated", fields = { "mailUpdated", "mail", "mailMoney" } },
+  { ts = "mailUpdated", fields = { "mailUpdated", "mail", "mailMoney", "mailLetters" } },
+  { ts = "profUpdated", fields = { "profUpdated", "professions", "recipes" } },
 }
 
 local function MergeChar(cur, c)
@@ -63,10 +65,20 @@ local function MergeChar(cur, c)
     for k, v in pairs(c) do copy[k] = v end
     return copy
   end
+  local newer = (c.updated or 0) > (cur.updated or 0)
   for _, part in ipairs(PARTS) do
     if (c[part.ts] or 0) > (cur[part.ts] or 0) then
       for _, f in ipairs(part.fields) do cur[f] = c[f] end
     end
+  end
+  -- Gold history: keep every day either side has; on the same day the newer record wins
+  if c.gold then
+    local merged = {}
+    for d, v in pairs(cur.gold or {}) do merged[d] = v end
+    for d, v in pairs(c.gold) do
+      if merged[d] == nil or newer then merged[d] = v end
+    end
+    cur.gold = merged
   end
   return cur
 end
@@ -79,7 +91,21 @@ local function load(file)
   return env.AltVaultDB
 end
 
-local merged = { chars = {}, items = {}, version = 1 }
+local merged = { chars = {}, items = {}, requests = {}, version = 1 }
+
+-- Reagent requests: requests[from][key] = { ..., t, done }; the newest version of each wins,
+-- so a request finished on one account stays finished.
+local function MergeRequests(src)
+  for from, list in pairs(src or {}) do
+    merged.requests[from] = merged.requests[from] or {}
+    for k, r in pairs(list) do
+      local cur = merged.requests[from][k]
+      if not cur or (r.t or 0) > (cur.t or 0) or ((r.t or 0) == (cur.t or 0) and r.done) then
+        merged.requests[from][k] = r
+      end
+    end
+  end
+end
 local found, perAccount = {}, {}
 for _, acc in ipairs(accounts) do
   local file = accountDir .. "/" .. acc .. "/SavedVariables/AltVault.lua"
@@ -88,6 +114,7 @@ for _, acc in ipairs(accounts) do
     found[acc] = file
     perAccount[acc] = db
     for id, link in pairs(db.items or {}) do merged.items[id] = link end
+    MergeRequests(db.requests)
     for key, c in pairs(db.chars or {}) do
       local k = Canon(key)
       merged.chars[k] = MergeChar(merged.chars[k], c)
@@ -138,11 +165,13 @@ local function ser(v, indent, out)
   else out[#out + 1] = "nil" end
 end
 
--- Each account keeps its own settings (minimap button, crafting panel); only characters and items are shared.
+-- Each account keeps its own settings (minimap button, crafting panel, mail warnings); characters, items
+-- and reagent requests are shared.
 local function TextFor(acc)
   local db = {}
   for k, v in pairs(perAccount[acc] or {}) do db[k] = v end
   db.chars, db.items, db.version = merged.chars, merged.items, merged.version
+  db.requests = merged.requests
   db.accounts, db.thisAccount = merged.accounts, acc
   local out = { "\nAltVaultDB = " }
   ser(db, "", out)

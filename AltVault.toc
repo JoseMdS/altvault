@@ -1,11 +1,14 @@
 ## Interface: 16001
 ## Title: AltVault
-## Notes: Search bags, bank, mail and gold across all your characters (and both accounts with the sync script).
+## Notes: Search bags, bank, mail, gold and professions across all your characters (and both accounts with the sync script). Rested XP, mail expiry warnings, gold history, reagent requests.
 ## Author: jose
-## Version: 1.2.0
+## Version: 1.3.0
 ## SavedVariables: AltVaultDB
 
 AltVault.lua
 Mail.lua
 Minimap.lua
 Crafting.lua
+Professions.lua
+Gold.lua
+Requests.lua

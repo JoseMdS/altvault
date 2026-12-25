@@ -161,6 +161,32 @@ local function UpdateBasics()
   c.money = GetMoney()
   c.updated = time()
   if DB.thisAccount then c.account = DB.thisAccount end
+  -- Rested XP (kept growing while logged out, see RestedNow)
+  c.xp, c.xpMax = UnitXP("player"), UnitXPMax("player")
+  c.rested = GetXPExhaustion and GetXPExhaustion() or 0
+  c.resting = IsResting and IsResting() and true or false
+  -- Gold history: the last amount seen each day
+  c.gold = c.gold or {}
+  c.gold[date("%Y-%m-%d")] = c.money
+  local cutoff = date("%Y-%m-%d", time() - 120 * 86400)
+  for day in pairs(c.gold) do
+    if day < cutoff then c.gold[day] = nil end
+  end
+end
+
+-- Rested XP now, as a share of a level (0-1.5), counting time since the character logged out:
+-- 5% of a level per 8 hours when resting (inn or city), a quarter of that elsewhere, at most 150%.
+local MAX_LEVEL = 60
+local function RestedNow(c)
+  if not c.xpMax or c.xpMax == 0 or (c.level or 0) >= MAX_LEVEL then return nil end
+  local rested = c.rested or 0
+  if c.updated and c.updated ~= 0 then
+    local hours = (time() - c.updated) / 3600
+    if (DB.chars[playerKey] ~= c) then
+      rested = rested + c.xpMax * 0.05 * (hours / 8) * (c.resting and 1 or 0.25)
+    end
+  end
+  return math.min(rested / c.xpMax, 1.5)
 end
 
 local function ScanBags()
@@ -240,10 +266,25 @@ end
 ------------------------------------------------------------------------
 -- Tooltip
 ------------------------------------------------------------------------
+local function AddCrafterLines(tt, id)
+  local list = ns.Crafters and ns.Crafters(id)
+  if not list or #list == 0 then return false end
+  local parts = {}
+  for i, cr in ipairs(list) do
+    if i > 4 then table.insert(parts, "...") break end
+    table.insert(parts, ClassColored(cr.char, ShortName(cr.key)) .. " |cffaaaaaa(" .. cr.prof .. ")|r")
+  end
+  tt:AddLine("|cff33ff99AltVault|r can craft: " .. table.concat(parts, ", "), 1, 1, 1, true)
+  return true
+end
+
 local function AddTooltipLines(tt, id)
   if not id or not DB then return end
   local total, rows = WhoHas(id)
-  if total == 0 then return end
+  if total == 0 then
+    if AddCrafterLines(tt, id) then tt:Show() end
+    return
+  end
   tt:AddLine(" ")
   tt:AddDoubleLine("|cff33ff99AltVault|r", "Total: " .. total, 1, 1, 1, 1, 1, 1)
   local per = {}
@@ -260,6 +301,7 @@ local function AddTooltipLines(tt, id)
     local p = per[key]
     tt:AddDoubleLine(ClassColored(p.char, ShortName(key)), table.concat(p.parts, ", "), 1, 1, 1, 0.8, 0.8, 0.8)
   end
+  AddCrafterLines(tt, id)
   tt:Show()
 end
 
@@ -291,6 +333,8 @@ local TABS = {
   { key = "bags", label = "Bags", icon = "Interface\\Icons\\INV_Misc_Bag_08" },
   { key = "bank", label = "Bank", icon = "Interface\\Icons\\INV_Box_02" },
   { key = "mail", label = "Mail", icon = "Interface\\Icons\\INV_Letter_15" },
+  { key = "professions", label = "Professions", icon = "Interface\\Icons\\Trade_BlackSmithing" },
+  { key = "gold", label = "Gold history (all characters)", icon = "Interface\\Icons\\INV_Misc_Coin_01" },
 }
 
 local CLASS_CIRCLES = "Interface\\TargetingFrame\\UI-Classes-Circles"
@@ -382,6 +426,27 @@ local function SidebarRow(i)
     SelectChar(self.key)
     ns.Refresh()
   end)
+  -- Hover: how old each part of this character's data is
+  row:SetScript("OnEnter", function(self)
+    local c = DB.chars[self.key]
+    if not c then return end
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText(ClassColored(c, ShortName(self.key)))
+    GameTooltip:AddDoubleLine("Bags and gold", Ago(c.updated), 1, 1, 1, 0.8, 0.8, 0.8)
+    GameTooltip:AddDoubleLine("Bank", c.bankUpdated and Ago(c.bankUpdated) or "not seen yet", 1, 1, 1, 0.8, 0.8, 0.8)
+    GameTooltip:AddDoubleLine("Mail", c.mailUpdated and Ago(c.mailUpdated) or "not checked yet", 1, 1, 1, 0.8, 0.8, 0.8)
+    GameTooltip:AddDoubleLine("Professions", c.profUpdated and Ago(c.profUpdated) or "not seen yet", 1, 1, 1, 0.8, 0.8, 0.8)
+    local rested = RestedNow(c)
+    if rested then
+      GameTooltip:AddDoubleLine("Rested XP (estimate)", math.floor(rested * 100) .. "% of a level", 1, 1, 1, 0.6, 0.6, 1)
+    end
+    local soon = ns.MailExpiring and ns.MailExpiring(c) or {}
+    if #soon > 0 then
+      GameTooltip:AddLine(#soon .. " letter(s) with items or gold run out in " .. ns.DaysLeft(soon[1].t), 1, 0.4, 0.4, true)
+    end
+    GameTooltip:Show()
+  end)
+  row:SetScript("OnLeave", function() GameTooltip:Hide() end)
   side.rows[i] = row
   return row
 end
@@ -414,7 +479,11 @@ local function RefreshSidebar()
       row:SetPoint("TOPLEFT", 2, y)
       SetClassBadge(row.badge, c, SetPortrait(row.portrait, c))
       row.name:SetText(ClassColored(c, ShortName(key)) .. (key == playerKey and " |cff33ff99(you)|r" or ""))
-      row.sub:SetText("|cffaaaaaa" .. (c.level and ("lvl " .. c.level) or "lvl ?") .. "|r   " .. Gold(c.money))
+      local rested = RestedNow(c)
+      local soon = ns.MailExpiring and #ns.MailExpiring(c) > 0
+      row.sub:SetText("|cffaaaaaa" .. (c.level and ("lvl " .. c.level) or "lvl ?") .. "|r  "
+        .. (rested and rested > 0 and ("|cff9999ffR " .. math.floor(rested * 100) .. "%|r  ") or "")
+        .. Gold(c.money) .. (soon and "  |cffff4040mail!|r" or ""))
       row.sel:SetShown(key == selectedKey)
       row:Show()
       y = y - 42
@@ -492,11 +561,15 @@ local function ShowGrid(counts)
   return #list
 end
 
-local function SetText(text)
+local function SetText(text, top)
   local t = frame.text
+  top = top or 0
+  t.body:ClearAllPoints()
+  t.body:SetPoint("TOPLEFT", 4, -4 - top)
   t.body:SetText(text)
-  t.child:SetHeight(t.body:GetStringHeight() + 20)
+  t.child:SetHeight(t.body:GetStringHeight() + 20 + top)
   t:SetVerticalScroll(0)
+  if top == 0 and ns.HideGoldChart then ns.HideGoldChart() end
 end
 
 local function ShowSearch(query)
@@ -505,11 +578,22 @@ local function ShowSearch(query)
   frame.header:SetText("Search: |cffffffff" .. query .. "|r")
   frame.status:SetText("")
   local results = Search(query)
-  if #results == 0 then
+  local recipes = ns.SearchRecipes and ns.SearchRecipes(query) or {}
+  if #results == 0 and #recipes == 0 then
     SetText("|cff888888No matches for '" .. query .. "'.|r")
     return
   end
   local lines = {}
+  if #recipes > 0 then
+    table.insert(lines, "|cff33ff99Recipes|r")
+    for i, rc in ipairs(recipes) do
+      if i > 20 then table.insert(lines, "      |cff888888... " .. (#recipes - 20) .. " more|r") break end
+      local link = rc.id and DB.items[rc.id]
+      table.insert(lines, string.format("   %s  |cffaaaaaa%s:|r %s", link or ("|cffffffff" .. rc.recipe .. "|r"),
+        rc.prof, ClassColored(rc.char, ShortName(rc.key))))
+    end
+    if #results > 0 then table.insert(lines, " ") table.insert(lines, "|cff33ff99Items|r") end
+  end
   for i, r in ipairs(results) do
     if i > 60 then
       table.insert(lines, "|cff888888... " .. (#results - 60) .. " more, refine your search.|r")
@@ -541,11 +625,37 @@ RefreshContent = function()
     ShowGrid({})
     return
   end
+  if selectedTab == "gold" then return ns.ShowGoldHistory() end
   local className = c.class and LOCALIZED_CLASS_NAMES_MALE and LOCALIZED_CLASS_NAMES_MALE[c.class] or ""
   frame.header:SetText(string.format("%s  |cffaaaaaalvl %s %s  -  %s|r   %s",
     ClassColored(c, ShortName(selectedKey)), c.level or "?", className,
     AccountLabel(AccountOf(c)), Money(c.money)))
 
+  if selectedTab == "professions" then
+    frame.grid:Hide()
+    frame.text:Show()
+    local lines, names = {}, {}
+    for name in pairs(c.professions or {}) do table.insert(names, name) end
+    table.sort(names)
+    for _, name in ipairs(names) do
+      local p = c.professions[name]
+      local list, recipes = (c.recipes or {})[name], {}
+      for recipe, id in pairs(list or {}) do table.insert(recipes, { name = recipe, id = id }) end
+      table.sort(recipes, function(a, b) return a.name < b.name end)
+      table.insert(lines, string.format("|cffffd100%s|r  |cffffffff%s/%s|r  |cffaaaaaa%s|r", name, p.rank or "?", p.max or "?",
+        list and (#recipes .. " recipes") or "open the profession window once to record recipes"))
+      for _, rc in ipairs(recipes) do
+        local link = rc.id ~= 0 and DB.items[rc.id]
+        table.insert(lines, "      " .. (link or ("|cffffffff" .. rc.name .. "|r")))
+      end
+      table.insert(lines, " ")
+    end
+    SetText(#lines > 0 and table.concat(lines, "\n")
+      or "|cff888888No professions recorded yet: log in on this character.|r")
+    frame.status:SetText("|cffaaaaaaProfessions " .. (c.profUpdated and ("updated " .. Ago(c.profUpdated)) or "not seen yet")
+      .. ". Tooltips show who can craft an item.|r")
+    return
+  end
   local n = ShowGrid(c[selectedTab])
   local status
   if selectedTab == "bags" then
@@ -555,6 +665,12 @@ RefreshContent = function()
       or "Bank not seen yet: visit a banker on this character."
   elseif c.mailUpdated then
     status = n .. " different items + " .. Money(c.mailMoney) .. " in mail, checked " .. Ago(c.mailUpdated)
+    local first = c.mailLetters and c.mailLetters[1]
+    if first and first.t then
+      local soon = first.t - time() < 3 * 86400
+      status = status .. (soon and "|r  |cffff4040" or ", ") .. "first letter runs out in " .. ns.DaysLeft(first.t)
+        .. (first.returned and " (deleted, not returned)" or "")
+    end
   else
     status = "Mailbox not checked yet: open a mailbox on this character."
   end
@@ -563,7 +679,7 @@ end
 
 local function CreateWindow()
   frame = CreateFrame("Frame", "AltVaultFrame", UIParent, "BasicFrameTemplateWithInset")
-  frame:SetSize(660, 500)
+  frame:SetSize(720, 500)
   frame:SetPoint("CENTER")
   frame:SetMovable(true)
   frame:EnableMouse(true)
@@ -667,11 +783,11 @@ local function CreateWindow()
   text:SetPoint("TOPLEFT", 232, -96)
   text:SetPoint("BOTTOMRIGHT", -32, 30)
   text.child = CreateFrame("Frame", nil, text)
-  text.child:SetSize(380, 10)
+  text.child:SetSize(440, 10)
   text:SetScrollChild(text.child)
   text.body = text.child:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   text.body:SetPoint("TOPLEFT", 4, -4)
-  text.body:SetWidth(380)
+  text.body:SetWidth(430)
   text.body:SetJustifyH("LEFT")
   text.body:SetSpacing(3)
   text:Hide()
@@ -698,6 +814,11 @@ ns.WhoHas = WhoHas
 ns.Money = Money
 ns.ClassColored = ClassColored
 ns.ShortName = ShortName
+ns.Ago = Ago
+ns.Gold = Gold
+ns.SetText = function(text, top) SetText(text, top) end
+ns.Frame = function() return frame end
+ns.RestedNow = function(c) return RestedNow(c) end
 ns.LocationLabel = function(where) return LOCATION_LABEL[where] or where end
 ns.OpenWindow = OpenWindow
 ns.ToggleWindow = function()
@@ -732,9 +853,13 @@ SlashCmdList.ALTVAULT = function(msg)
     ns.ToggleMinimapButton()
   elseif cmd == "crafting" and rest == "" then
     ns.ToggleCraftingPanel()
+  elseif cmd == "mailwarn" and rest == "" then
+    DB.mailWarnings = (DB.mailWarnings == false)
+    print("|cff33ff99AltVault|r: mail expiry warnings at login " .. (DB.mailWarnings and "on" or "off"))
   elseif cmd == "help" then
-    print("|cff33ff99AltVault|r: /vault - open window | /vault <item> - search | /vault delete <name>")
+    print("|cff33ff99AltVault|r: /vault - open window | /vault <item or recipe> - search | /vault delete <name>")
     print("|cff33ff99AltVault|r: /vault minimap - hide/show minimap button | /vault crafting - reagent panel on/off")
+    print("|cff33ff99AltVault|r: /vault mailwarn - mail expiry warnings at login on/off")
   elseif frame and frame:IsShown() and msg == "" then
     frame:Hide()
   else
@@ -755,6 +880,10 @@ ev:RegisterEvent("BANKFRAME_CLOSED")
 ev:RegisterEvent("PLAYERBANKSLOTS_CHANGED")
 ev:RegisterEvent("PLAYER_MONEY")
 ev:RegisterEvent("PLAYER_LOGOUT")
+pcall(ev.RegisterEvent, ev, "PLAYER_XP_UPDATE")
+pcall(ev.RegisterEvent, ev, "UPDATE_EXHAUSTION")
+pcall(ev.RegisterEvent, ev, "PLAYER_UPDATE_RESTING")
+pcall(ev.RegisterEvent, ev, "PLAYER_LEVEL_UP")
 
 local pending = false
 local function QueueScan()
@@ -796,7 +925,8 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     C_Timer.After(0.5, function() ScanBank() ns.Refresh() end)
   elseif event == "BANKFRAME_CLOSED" then
     bankOpen = false
-  elseif event == "PLAYER_MONEY" then
+  elseif event == "PLAYER_MONEY" or event == "PLAYER_XP_UPDATE" or event == "UPDATE_EXHAUSTION"
+      or event == "PLAYER_UPDATE_RESTING" or event == "PLAYER_LEVEL_UP" then
     UpdateBasics()
     ns.Refresh()
   elseif event == "PLAYER_LOGOUT" then
