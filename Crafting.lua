@@ -100,7 +100,17 @@ local function Render(title, list)
   if #list == 0 then table.insert(lines, "|cff888888No reagents.|r") end
   for _, r in ipairs(list) do table.insert(lines, Line(r)) end
   panel.text:SetText(table.concat(lines, "\n"))
-  panel:SetHeight(panel.text:GetStringHeight() + 20)
+  panel.list = list
+  -- "Ask alts" only when you're short of something an alt has
+  local canAsk = false
+  for _, r in ipairs(list) do
+    local total, rows = ns.WhoHas(r.id)
+    local mine = 0
+    for _, row in ipairs(rows) do if row.key == ns.PlayerKey() then mine = mine + row.count end end
+    if mine < r.need and total > mine then canAsk = true break end
+  end
+  panel.ask:SetShown(canAsk)
+  panel:SetHeight(panel.text:GetStringHeight() + 20 + (canAsk and 26 or 0))
 end
 
 -- Default spot: clear of the window's close button and the tab strip on its right edge.
@@ -180,6 +190,34 @@ local function Create()
       PlacePanel()
     end
   end)
+  -- Ask your alts to mail what you're short of (shift-click: enough for 5 crafts)
+  panel.ask = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+  panel.ask:SetSize(120, 20)
+  panel.ask:SetPoint("BOTTOMLEFT", 8, 8)
+  panel.ask:SetText("Ask alts")
+  panel.ask:SetScript("OnClick", function()
+    local crafts = IsShiftKeyDown() and 5 or 1
+    local asked = ns.RequestReagents(panel.list, crafts)
+    if #asked == 0 then
+      print("|cff33ff99AltVault|r: nothing to ask for: you have enough, or no alt has it.")
+      return
+    end
+    local parts = {}
+    for _, a in ipairs(asked) do
+      local link = ns.GetDB().items[a.id]
+      table.insert(parts, ns.ShortName(a.from) .. " " .. a.count .. "x " .. ((link and link:match("%[(.-)%]")) or ("item " .. a.id)))
+    end
+    print("|cff33ff99AltVault|r: asked " .. table.concat(parts, ", ")
+      .. ". Next time they open a mailbox, AltVault fills in the mail to you.")
+  end)
+  panel.ask:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText("Ask alts")
+    GameTooltip:AddLine("Saves a request for the reagents you're short of. When an alt that has them opens a mailbox, AltVault fills in the mail to you. Shift-click asks for enough for 5 crafts.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  panel.ask:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  panel.ask:Hide()
   panel.text:SetWidth(230)
   panel.text:SetJustifyH("LEFT")
   panel.text:SetSpacing(2)
